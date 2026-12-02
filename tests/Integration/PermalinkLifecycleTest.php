@@ -254,7 +254,13 @@ class PermalinkLifecycleTest extends TestCase
         $indexed = false;
 
         foreach ($Table->getIndexes() as $Index) {
-            if ($Index->getColumns() === ['link']) {
+            $columns = [];
+
+            foreach ($Index->getIndexedColumns() as $IndexedColumn) {
+                $columns[] = $IndexedColumn->getColumnName()->getIdentifier()->getValue();
+            }
+
+            if ($columns === ['link']) {
                 $indexed = true;
             }
         }
