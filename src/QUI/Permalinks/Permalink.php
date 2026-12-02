@@ -489,33 +489,44 @@ class Permalink
     }
 
     /**
-     * Event : on request
-     *
-     * @param \QUI\Rewrite $Rewrite
-     * @param string $url
+     * Event : on error header show before
+     * The core found no site for the request. If the path is a permalink, its site is
+     * delivered instead of the error site (core: Rewrite::showErrorHeader()).
      */
-    public static function onRequest(QUI\Rewrite $Rewrite, string $url): void
+    public static function onErrorHeaderShowBefore(int $code, string $url = ''): void
     {
-        // media files are irrelevant
-        if (strpos($url, 'media/cache') !== false) {
+        if ($code !== Response::HTTP_NOT_FOUND) {
             return;
         }
 
-        if (empty($url)) {
-            return;
+        $path = ltrim((string)($_REQUEST['_url'] ?? ''), '/');
+
+        self::resolveNotFound(QUI::getRewrite(), $path);
+    }
+
+    /**
+     * Resolve a path the core could not resolve: sets the permalink site at the rewrite
+     *
+     * @return bool true if a permalink site was set
+     */
+    public static function resolveNotFound(QUI\Rewrite $Rewrite, string $url): bool
+    {
+        // media files are irrelevant
+        if ($url === '' || str_contains($url, 'media/cache')) {
+            return false;
         }
 
         try {
             $Project = $Rewrite->getProject();
 
             if ($Project === null) {
-                return;
+                return false;
             }
 
             $Site = self::getSiteByPermalink($Project, $url);
 
             if (
-                strpos($url, '.html') !== false
+                str_contains($url, '.html')
                 && (int)QUI::conf('globals', 'htmlSuffix') === 0
             ) {
                 // redirect to original site
@@ -528,6 +539,8 @@ class Permalink
             }
 
             $Rewrite->setSite($Site);
+
+            return true;
         } catch (QUI\Exception $Exception) {
             if ($Exception->getCode() === 705) {
                 QUI\System\Log::writeException($Exception, QUI\System\Log::LEVEL_INFO);
@@ -539,6 +552,17 @@ class Permalink
         } catch (DBALException $Exception) {
             self::logDatabaseError($Exception);
         }
+
+        return false;
+    }
+
+    /**
+     * @deprecated Permalinks are resolved in onErrorHeaderShowBefore, only for requests
+     *             the core cannot resolve. Kept for callers of the former event handler.
+     */
+    public static function onRequest(QUI\Rewrite $Rewrite, string $url): void
+    {
+        self::resolveNotFound($Rewrite, $url);
     }
 
     /**

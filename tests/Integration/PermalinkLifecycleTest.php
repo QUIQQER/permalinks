@@ -206,7 +206,7 @@ class PermalinkLifecycleTest extends TestCase
         self::assertSame('original-url', $url);
     }
 
-    public function testRequestEventSelectsSiteAndIgnoresIrrelevantUrls(): void
+    public function testNotFoundRequestSelectsThePermalinkSiteAndIgnoresIrrelevantUrls(): void
     {
         Permalink::setPermalinkForSite($this->FirstSite, 'request-link');
 
@@ -214,27 +214,27 @@ class PermalinkLifecycleTest extends TestCase
         $Rewrite->expects(self::once())->method('getProject')->willReturn($this->Project);
         $Rewrite->expects(self::once())->method('setSite')->with($this->FirstSite);
 
-        Permalink::onRequest($Rewrite, '');
-        Permalink::onRequest($Rewrite, 'media/cache/image.jpg');
-        Permalink::onRequest($Rewrite, 'request-link');
+        Permalink::resolveNotFound($Rewrite, '');
+        Permalink::resolveNotFound($Rewrite, 'media/cache/image.jpg');
+        Permalink::resolveNotFound($Rewrite, 'request-link');
     }
 
-    public function testUnknownRequestDoesNotSelectSite(): void
+    public function testUnknownNotFoundRequestDoesNotSelectSite(): void
     {
         $Rewrite = $this->createMock(QUI\Rewrite::class);
         $Rewrite->expects(self::once())->method('getProject')->willReturn($this->Project);
         $Rewrite->expects(self::never())->method('setSite');
 
-        Permalink::onRequest($Rewrite, 'missing-link');
+        Permalink::resolveNotFound($Rewrite, 'missing-link');
     }
 
-    public function testRequestWithoutProjectDoesNotSelectSite(): void
+    public function testNotFoundRequestWithoutProjectDoesNotSelectSite(): void
     {
         $Rewrite = $this->createMock(QUI\Rewrite::class);
         $Rewrite->expects(self::once())->method('getProject')->willReturn(null);
         $Rewrite->expects(self::never())->method('setSite');
 
-        Permalink::onRequest($Rewrite, 'request-link');
+        Permalink::resolveNotFound($Rewrite, 'request-link');
     }
 
     public function testTheSetupCreatesThePermalinkTableOfTheStandardProject(): void
@@ -350,6 +350,18 @@ class PermalinkLifecycleTest extends TestCase
 
         self::assertSame([], $this->firstSiteAttributes);
         self::assertSame('original-url', $url);
+    }
+
+    public function testTheResolverReportsWhetherASiteWasSet(): void
+    {
+        Permalink::setPermalinkForSite($this->FirstSite, 'reported-link');
+
+        $Rewrite = $this->createMock(QUI\Rewrite::class);
+        $Rewrite->method('getProject')->willReturn($this->Project);
+
+        self::assertTrue(Permalink::resolveNotFound($Rewrite, 'reported-link'));
+        self::assertFalse(Permalink::resolveNotFound($Rewrite, 'unknown-link'));
+        self::assertFalse(Permalink::resolveNotFound($Rewrite, ''));
     }
 
     public function testUrlNormalizationKeepsPathSeparators(): void

@@ -17,7 +17,7 @@
     },
     "require": {
         "php": "^8.2",
-        "quiqqer/core": "^2"
+        "quiqqer/core": "^2.46"
     },
     "autoload": {
         "psr-4": {
