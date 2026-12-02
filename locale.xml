@@ -93,6 +93,16 @@
             <it><![CDATA[Non è stato possibile impostare il permalink perché è già assegnato a un’altra pagina.]]></it>
             <pl><![CDATA[Nie udało się ustawić bezpośredniego odnośnika, ponieważ jest już przypisany do innej strony.]]></pl>
         </locale>
+        <locale name="exception.too.long">
+            <de><![CDATA[Der Permalink ist zu lang. Erlaubt sind höchstens [max] Zeichen.]]></de>
+            <en><![CDATA[The permalink is too long. At most [max] characters are allowed.]]></en>
+            <es><![CDATA[El enlace permanente es demasiado largo. Se permiten como máximo [max] caracteres.]]></es>
+            <pt><![CDATA[A ligação permanente é demasiado longa. São permitidos no máximo [max] caracteres.]]></pt>
+            <fr><![CDATA[Le lien permanent est trop long. [max] caractères au maximum sont autorisés.]]></fr>
+            <it><![CDATA[Il permalink è troppo lungo. Sono consentiti al massimo [max] caratteri.]]></it>
+            <pl><![CDATA[Bezpośredni odnośnik jest za długi. Dozwolonych jest maksymalnie [max] znaków.]]></pl>
+        </locale>
+
         <locale name="exception.not.found">
             <de><![CDATA[Der Permalink wurde nicht gefunden.]]></de>
             <en><![CDATA[The permalink could not be found.]]></en>

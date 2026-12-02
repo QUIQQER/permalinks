@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
 <database>
+    <!-- runs after the tables were created: removes permalinks of sites that no longer exist -->
+    <global execute="\QUI\Permalinks\Permalink::removeAllOrphans"/>
+
     <projects>
         <table name="permalinks" no-project-lang="1">
             <field type="bigint">id</field>
             <field type="string" length="2">lang</field>
-            <field type="text" nullable="true" default="null">link</field>
+            <field type="string" length="255" nullable="true" default="null">link</field>
             <primary>id,lang</primary>
             <index>link</index>
         </table>

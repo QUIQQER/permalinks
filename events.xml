@@ -5,4 +5,5 @@
     <event on="onSiteLoad" fire="\QUI\Permalinks\Permalink::onSiteLoad" />
     <event on="onRequest" fire="\QUI\Permalinks\Permalink::onRequest" />
     <event on="onUrlRewritten" fire="\QUI\Permalinks\Permalink::onUrlRewritten" />
+    <event on="onSiteDestroy" fire="\QUI\Permalinks\Permalink::onSiteDestroy" />
 </events>

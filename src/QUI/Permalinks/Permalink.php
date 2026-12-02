@@ -6,6 +6,7 @@
 
 namespace QUI\Permalinks;
 
+use Doctrine\DBAL\Exception as DBALException;
 use QUI;
 use QUI\Utils\Doctrine;
 use QUI\Utils\Security\Orthos;
@@ -20,6 +21,13 @@ use Symfony\Component\HttpFoundation\Response;
  */
 class Permalink
 {
+    /**
+     * Longest permalink that fits the portable link column (string, length 255).
+     */
+    public const MAX_LENGTH = 255;
+
+    private static bool $databaseErrorLogged = false;
+
     /**
      * Set the permalink for a Site
      *
@@ -40,6 +48,8 @@ class Permalink
                 )
             );
         }
+
+        self::checkLength((string)$permalink);
 
         $Project = $Site->getproject();
         $table   = QUI::getDBProjectTableName('permalinks', $Project, false);
@@ -216,6 +226,114 @@ class Permalink
     }
 
     /**
+     * Change the permalink of a site that already has one
+     *
+     * @param \QUI\Projects\Site $Site
+     * @param string $permalink
+     *
+     * @throws \QUI\Exception - 409 if another site already uses the permalink
+     */
+    public static function changePermalinkForSite($Site, $permalink): void
+    {
+        self::checkLength((string)$permalink);
+
+        $Project = $Site->getProject();
+
+        try {
+            $Owner = self::getSiteByPermalink($Project, $permalink);
+        } catch (QUI\Exception) {
+            $Owner = null;
+        }
+
+        if ($Owner !== null && (int)$Owner->getId() !== (int)$Site->getId()) {
+            throw new QUI\Exception(
+                QUI::getLocale()->get(
+                    'quiqqer/permalinks',
+                    'exception.couldNotSet.already.exists'
+                ),
+                409
+            );
+        }
+
+        QUI::getDataBaseConnection()->update(
+            QUI::getDBProjectTableName('permalinks', $Project, false),
+            ['link' => $permalink],
+            [
+                'id'   => $Site->getId(),
+                'lang' => $Project->getLang()
+            ]
+        );
+    }
+
+    /**
+     * Remove the permalinks of one project language whose site no longer exists
+     *
+     * @return int number of removed permalinks
+     *
+     * @throws DBALException
+     */
+    public static function removeOrphans(QUI\Projects\Project $Project): int
+    {
+        $permalinks = QUI::getDBProjectTableName('permalinks', $Project, false);
+        $sites = QUI::getDBProjectTableName('sites', $Project);
+
+        $Connection = QUI::getDataBaseConnection();
+
+        if (!$Connection->createSchemaManager()->tablesExist([$permalinks, $sites])) {
+            return 0;
+        }
+
+        $sql = 'DELETE FROM ' . Doctrine::quoteIdentifier($permalinks)
+            . ' WHERE ' . Doctrine::quoteIdentifier('lang') . ' = :lang'
+            . ' AND ' . Doctrine::quoteIdentifier('id') . ' NOT IN ('
+            . 'SELECT ' . Doctrine::quoteIdentifier('id') . ' FROM ' . Doctrine::quoteIdentifier($sites)
+            . ')';
+
+        return (int)$Connection->executeStatement($sql, ['lang' => $Project->getLang()]);
+    }
+
+    /**
+     * Setup: remove the permalinks of destroyed sites in every project language
+     */
+    public static function removeAllOrphans(): void
+    {
+        foreach (QUI::getProjectManager()::getProjectList() as $Project) {
+            try {
+                $removed = self::removeOrphans($Project);
+            } catch (\Exception $Exception) {
+                QUI\System\Log::writeException($Exception);
+                continue;
+            }
+
+            if ($removed > 0) {
+                QUI\System\Log::addInfo(
+                    'quiqqer/permalinks: removed ' . $removed . ' permalinks of destroyed sites in '
+                    . $Project->getName() . ' (' . $Project->getLang() . ')'
+                );
+            }
+        }
+    }
+
+    /**
+     * @throws QUI\Exception - 400 if the permalink does not fit the link column
+     */
+    private static function checkLength(string $permalink): void
+    {
+        if (mb_strlen($permalink) <= self::MAX_LENGTH) {
+            return;
+        }
+
+        throw new QUI\Exception(
+            QUI::getLocale()->get(
+                'quiqqer/permalinks',
+                'exception.too.long',
+                ['max' => self::MAX_LENGTH]
+            ),
+            400
+        );
+    }
+
+    /**
      * Events
      */
 
@@ -239,9 +357,7 @@ class Permalink
      */
     public static function onSave($Site): void
     {
-
         if (!$Site->getAttribute('quiqqer.permalinks.site.permalink')) {
-//            QUI\System\Log::writeRecursive(['Event onsiteSave triggered in permalink' => 'returning']);
             return;
         }
 
@@ -250,22 +366,23 @@ class Permalink
 
         try {
             $oldLink = self::getPermalinkForSite($Site);
+        } catch (QUI\Exception) {
+            $oldLink = null;
+        }
 
-            if ($oldLink == $permalink) {
-                return;
-            }
-        } catch (QUI\Exception $Exception) {
+        if ($oldLink === $permalink) {
+            return;
         }
 
         try {
-            self::setPermalinkForSite($Site, $permalink);
-        } catch (QUI\Exception $Exception) {
-            if ($Exception->getCode() === 409) {
-                QUI\System\Log::writeException($Exception, QUI\System\Log::LEVEL_INFO);
+            if ($oldLink === null) {
+                self::setPermalinkForSite($Site, $permalink);
             } else {
-                QUI\System\Log::writeException($Exception);
-                QUI::getMessagesHandler()->addError($Exception->getMessage());
+                self::changePermalinkForSite($Site, $permalink);
             }
+        } catch (QUI\Exception $Exception) {
+            QUI\System\Log::writeException($Exception, QUI\System\Log::LEVEL_INFO);
+            QUI::getMessagesHandler()->addError($Exception->getMessage());
         }
     }
 
@@ -278,7 +395,7 @@ class Permalink
      *
      * @return string
      */
-    public static function clearPermaLinkUrl($url, QUI\Projects\Project $Project = null)
+    public static function clearPermaLinkUrl($url, ?QUI\Projects\Project $Project = null)
     {
         // space separator
         $url = str_replace(QUI\Rewrite::URL_SPACE_CHARACTER, ' ', $url);
@@ -364,7 +481,10 @@ class Permalink
 
             // canonical setzen
             $Site->setAttribute('canonical', $link);
-        } catch (QUI\Exception $Exception) {
+        } catch (QUI\Exception) {
+        } catch (DBALException $Exception) {
+            // e.g. the permalink table is missing: the site itself must still load
+            self::logDatabaseError($Exception);
         }
     }
 
@@ -416,6 +536,8 @@ class Permalink
             } else {
                 QUI\System\Log::writeException($Exception);
             }
+        } catch (DBALException $Exception) {
+            self::logDatabaseError($Exception);
         }
     }
 
@@ -432,5 +554,34 @@ class Permalink
         } catch (\Exception $Exception) {
 //            QUI\System\Log::writeException($Exception);
         }
+    }
+
+    /**
+     * Event : on site destroy
+     * The core removes the site data of the site tables only, the permalink table has
+     * no language suffix and stays untouched, so the permalink is removed here.
+     *
+     * @param \QUI\Projects\Site\Edit $Site
+     */
+    public static function onSiteDestroy($Site): void
+    {
+        try {
+            self::deletePermalinkForSite($Site);
+        } catch (\Exception $Exception) {
+            QUI\System\Log::writeException($Exception);
+        }
+    }
+
+    /**
+     * Logs a database error once per request, the events run for every site and url.
+     */
+    private static function logDatabaseError(DBALException $Exception): void
+    {
+        if (self::$databaseErrorLogged) {
+            return;
+        }
+
+        self::$databaseErrorLogged = true;
+        QUI\System\Log::writeException($Exception);
     }
 }
