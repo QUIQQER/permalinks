@@ -12,6 +12,7 @@ use QUI\Permalinks\Permalink;
 use QUI\Projects\Manager as ProjectManager;
 use QUI\Projects\Project;
 use QUI\Projects\Site;
+use QUI\Utils\Text\XML;
 
 class PermalinkLifecycleTest extends TestCase
 {
@@ -63,7 +64,13 @@ class PermalinkLifecycleTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->createPermalinksTable();
         QUI::getDataBaseConnection()->delete($this->table, []);
+
+        if (QUI::getSchemaManager()->tablesExist([$this->sitesTable()])) {
+            QUI::getSchemaManager()->dropTable($this->sitesTable());
+        }
+
         unset(ProjectManager::$projects[self::PROJECT_NAME]);
         $this->firstSiteAttributes = [];
     }
@@ -230,6 +237,115 @@ class PermalinkLifecycleTest extends TestCase
         Permalink::onRequest($Rewrite, 'request-link');
     }
 
+    public function testTheSetupCreatesThePermalinkTableOfTheStandardProject(): void
+    {
+        $Standard = QUI::getProjectManager()->getStandard();
+        $table = QUI::getDBProjectTableName('permalinks', $Standard, false);
+
+        self::assertTrue(
+            QUI::getSchemaManager()->tablesExist([$table]),
+            'The package setup did not create ' . $table . ' from database.xml.'
+        );
+    }
+
+    public function testTheLinkColumnIsIndexed(): void
+    {
+        $Table = QUI::getSchemaManager()->introspectTableByUnquotedName($this->table);
+        $indexed = false;
+
+        foreach ($Table->getIndexes() as $Index) {
+            if ($Index->getColumns() === ['link']) {
+                $indexed = true;
+            }
+        }
+
+        self::assertTrue($indexed);
+    }
+
+    public function testSavingAnotherPermalinkChangesIt(): void
+    {
+        $this->FirstSite->setAttribute('quiqqer.permalinks.site.permalink', 'old-link');
+        Permalink::onSave($this->FirstSite);
+
+        $this->FirstSite->setAttribute('quiqqer.permalinks.site.permalink', 'new-link');
+        Permalink::onSave($this->FirstSite);
+
+        self::assertSame('new-link', Permalink::getPermalinkForSite($this->FirstSite));
+        self::assertSame($this->FirstSite, Permalink::getSiteByPermalink($this->Project, 'new-link'));
+    }
+
+    public function testAPermalinkOfAnotherSiteIsNotTakenOver(): void
+    {
+        Permalink::setPermalinkForSite($this->SecondSite, 'taken-link');
+        Permalink::setPermalinkForSite($this->FirstSite, 'own-link');
+
+        try {
+            Permalink::changePermalinkForSite($this->FirstSite, 'taken-link');
+            self::fail('A permalink of another site must not be taken over.');
+        } catch (QUI\Exception $Exception) {
+            self::assertSame(409, $Exception->getCode());
+        }
+
+        self::assertSame('own-link', Permalink::getPermalinkForSite($this->FirstSite));
+        self::assertSame('taken-link', Permalink::getPermalinkForSite($this->SecondSite));
+    }
+
+    public function testTooLongPermalinksAreRejected(): void
+    {
+        $this->expectException(QUI\Exception::class);
+        $this->expectExceptionCode(400);
+
+        Permalink::setPermalinkForSite($this->FirstSite, str_repeat('a', Permalink::MAX_LENGTH + 1));
+    }
+
+    public function testThePermalinkIsRemovedWhenTheSiteIsDestroyed(): void
+    {
+        Permalink::setPermalinkForSite($this->FirstSite, 'destroyed-link');
+        Permalink::setPermalinkForSite($this->SecondSite, 'kept-link');
+
+        Permalink::onSiteDestroy($this->FirstSite);
+
+        self::assertSame('kept-link', Permalink::getPermalinkForSite($this->SecondSite));
+
+        $this->expectException(QUI\Exception::class);
+        $this->expectExceptionCode(404);
+        Permalink::getSiteByPermalink($this->Project, 'destroyed-link');
+    }
+
+    public function testPermalinksOfMissingSitesAreRemoved(): void
+    {
+        $Sites = new Table($this->sitesTable());
+        $Sites->addColumn('id', 'bigint');
+        QUI::getSchemaManager()->createTable($Sites);
+        QUI::getDataBaseConnection()->insert($this->sitesTable(), ['id' => 2]);
+
+        $Connection = QUI::getDataBaseConnection();
+        $Connection->insert($this->table, ['id' => 2, 'lang' => self::LANGUAGE, 'link' => 'existing-site']);
+        $Connection->insert($this->table, ['id' => 3, 'lang' => self::LANGUAGE, 'link' => 'destroyed-site']);
+        $Connection->insert($this->table, ['id' => 3, 'lang' => 'en', 'link' => 'other-language']);
+
+        self::assertSame(1, Permalink::removeOrphans($this->Project));
+
+        $links = $Connection->fetchFirstColumn(
+            'SELECT link FROM ' . QUI\Utils\Doctrine::quoteIdentifier($this->table) . ' ORDER BY link'
+        );
+
+        self::assertSame(['existing-site', 'other-language'], $links);
+    }
+
+    public function testASiteStillLoadsWithoutThePermalinkTable(): void
+    {
+        QUI::getSchemaManager()->dropTable($this->table);
+
+        Permalink::onSiteLoad($this->FirstSite);
+
+        $url = 'original-url';
+        Permalink::onUrlRewritten($this->FirstSite, $url);
+
+        self::assertSame([], $this->firstSiteAttributes);
+        self::assertSame('original-url', $url);
+    }
+
     public function testUrlNormalizationKeepsPathSeparators(): void
     {
         self::assertSame('hello-world/path', Permalink::clearPermaLinkUrl('hello--world._/path'));
@@ -262,6 +378,10 @@ class PermalinkLifecycleTest extends TestCase
         return $Site;
     }
 
+    /**
+     * Creates the table exactly like the package setup does: from the package database.xml
+     * through the core import, so a definition the database rejects fails here as well.
+     */
     private function createPermalinksTable(): void
     {
         $SchemaManager = QUI::getSchemaManager();
@@ -270,11 +390,14 @@ class PermalinkLifecycleTest extends TestCase
             return;
         }
 
-        $Table = new Table($this->table);
-        $Table->addColumn('id', 'bigint');
-        $Table->addColumn('lang', 'string', ['length' => 2]);
-        $Table->addColumn('link', 'text', ['notnull' => false]);
-        $Table->setPrimaryKey(['id', 'lang']);
-        $SchemaManager->createTable($Table);
+        $definition = XML::getDataBaseFromXml(dirname(__DIR__, 2) . '/database.xml')['projects'][0];
+
+        $Import = new \ReflectionMethod(XML::class, 'importDataBaseTable');
+        $Import->invoke(null, $this->table, $definition);
+    }
+
+    private function sitesTable(): string
+    {
+        return QUI::getDBProjectTableName('sites', $this->Project);
     }
 }
