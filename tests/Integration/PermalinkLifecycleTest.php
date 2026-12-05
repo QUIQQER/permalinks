@@ -24,6 +24,8 @@ class PermalinkLifecycleTest extends TestCase
     private Site\Edit&MockObject $FirstSite;
     private Site\Edit&MockObject $SecondSite;
     private string $table;
+    private string $sitesTable;
+    private string $vhostPath = '';
 
     /** @var array<string, mixed> */
     private array $firstSiteAttributes = [];
@@ -33,6 +35,9 @@ class PermalinkLifecycleTest extends TestCase
         $this->Project = $this->createMock(Project::class);
         $this->Project->method('getName')->willReturn(self::PROJECT_NAME);
         $this->Project->method('getLang')->willReturn(self::LANGUAGE);
+        $this->Project->method('getVHost')->willReturn('https://permalinks.test');
+        $this->Project->method('getHost')->willReturn('permalinks.test');
+        $this->Project->method('getVHostPath')->willReturnCallback(fn(): string => $this->vhostPath);
         $this->Project->method('getAttribute')->willReturnCallback(
             static fn(string $name): string => match ($name) {
                 'name' => self::PROJECT_NAME,
@@ -58,8 +63,11 @@ class PermalinkLifecycleTest extends TestCase
         ProjectManager::$projects[self::PROJECT_NAME][self::LANGUAGE] = $this->Project;
 
         $this->table = QUI::getDBProjectTableName('permalinks', $this->Project, false);
+        // resolved here: the project mock no longer answers in tearDown()
+        $this->sitesTable = QUI::getDBProjectTableName('sites', $this->Project);
         $this->createPermalinksTable();
         QUI::getDataBaseConnection()->delete($this->table, []);
+        Permalink::clearCache();
     }
 
     protected function tearDown(): void
@@ -73,6 +81,8 @@ class PermalinkLifecycleTest extends TestCase
 
         unset(ProjectManager::$projects[self::PROJECT_NAME]);
         $this->firstSiteAttributes = [];
+        $this->vhostPath = '';
+        Permalink::clearCache();
     }
 
     public static function tearDownAfterClass(): void
@@ -190,20 +200,20 @@ class PermalinkLifecycleTest extends TestCase
         self::assertSame('event-link', $this->FirstSite->getAttribute('quiqqer.permalinks.site.permalink'));
         self::assertSame('event-link', $this->FirstSite->getAttribute('canonical'));
 
-        $url = 'original-url';
-        Permalink::onUrlRewritten($this->FirstSite, $url);
-        self::assertSame('event-link', $url);
+        $url = false;
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url);
+        self::assertSame($this->permalinkUrl('event-link'), $url);
     }
 
     public function testMissingPermalinkLeavesLoadAndRewriteValuesUntouched(): void
     {
         Permalink::onSiteLoad($this->FirstSite);
 
-        $url = 'original-url';
-        Permalink::onUrlRewritten($this->FirstSite, $url);
+        $url = false;
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url);
 
         self::assertSame([], $this->firstSiteAttributes);
-        self::assertSame('original-url', $url);
+        self::assertFalse($url);
     }
 
     public function testNotFoundRequestSelectsThePermalinkSiteAndIgnoresIrrelevantUrls(): void
@@ -320,6 +330,11 @@ class PermalinkLifecycleTest extends TestCase
 
     public function testPermalinksOfMissingSitesAreRemoved(): void
     {
+        // a sites table of an aborted run must not break the test
+        if (QUI::getSchemaManager()->tablesExist([$this->sitesTable()])) {
+            QUI::getSchemaManager()->dropTable($this->sitesTable());
+        }
+
         $Sites = new Table($this->sitesTable());
         $Sites->addColumn('id', 'bigint');
         QUI::getSchemaManager()->createTable($Sites);
@@ -345,11 +360,11 @@ class PermalinkLifecycleTest extends TestCase
 
         Permalink::onSiteLoad($this->FirstSite);
 
-        $url = 'original-url';
-        Permalink::onUrlRewritten($this->FirstSite, $url);
+        $url = false;
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url);
 
         self::assertSame([], $this->firstSiteAttributes);
-        self::assertSame('original-url', $url);
+        self::assertFalse($url);
     }
 
     public function testTheResolverReportsWhetherASiteWasSet(): void
@@ -362,6 +377,94 @@ class PermalinkLifecycleTest extends TestCase
         self::assertTrue(Permalink::resolveNotFound($Rewrite, 'reported-link'));
         self::assertFalse(Permalink::resolveNotFound($Rewrite, 'unknown-link'));
         self::assertFalse(Permalink::resolveNotFound($Rewrite, ''));
+    }
+
+    public function testTheCoreUrlEventReachesThePermalinkHandler(): void
+    {
+        Permalink::setPermalinkForSite($this->FirstSite, 'core-event-link');
+
+        // register the handlers exactly as declared in events.xml and fire the event
+        // with the name and arguments of Site::getUrlRewritten()
+        $Events = new QUI\Events\Event();
+        $Xml = simplexml_load_file(dirname(__DIR__, 2) . '/events.xml');
+        self::assertNotFalse($Xml);
+
+        foreach ($Xml->event as $Event) {
+            $Events->addEvent((string)$Event['on'], ltrim((string)$Event['fire'], '\\'));
+        }
+
+        $url = false;
+        $Events->fireEvent('siteGetUrlRewritten', [$this->FirstSite, &$url, [], []]);
+
+        self::assertSame($this->permalinkUrl('core-event-link'), $url);
+    }
+
+    public function testUrlsWithParametersKeepTheRegularUrl(): void
+    {
+        Permalink::setPermalinkForSite($this->FirstSite, 'paged-link');
+
+        $url = false;
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url, ['page' => 2]);
+        self::assertFalse($url);
+
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url, [], ['sort' => 'date']);
+        self::assertFalse($url);
+    }
+
+    public function testAUrlOfAnotherHandlerIsKept(): void
+    {
+        Permalink::setPermalinkForSite($this->FirstSite, 'second-handler-link');
+
+        $url = '/set-by-another-handler';
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url);
+
+        self::assertSame('/set-by-another-handler', $url);
+    }
+
+    public function testThePermalinkUrlCarriesTheLanguagePath(): void
+    {
+        $this->vhostPath = 'en';
+        Permalink::setPermalinkForSite($this->FirstSite, 'language-link');
+
+        $url = false;
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url);
+
+        self::assertSame($this->permalinkUrl('en/language-link'), $url);
+    }
+
+    public function testAChangedPermalinkIsNotServedFromTheCache(): void
+    {
+        Permalink::setPermalinkForSite($this->FirstSite, 'cached-link');
+        self::assertSame('cached-link', Permalink::getPermalinkForSite($this->FirstSite));
+
+        Permalink::changePermalinkForSite($this->FirstSite, 'changed-link');
+        self::assertSame('changed-link', Permalink::getPermalinkForSite($this->FirstSite));
+
+        Permalink::deletePermalinkForSite($this->FirstSite);
+
+        $this->expectException(QUI\Exception::class);
+        $this->expectExceptionCode(404);
+        Permalink::getPermalinkForSite($this->FirstSite);
+    }
+
+    public function testASiteWithoutPermalinkIsLookedUpOncePerRequest(): void
+    {
+        $url = false;
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url);
+
+        // a permalink written past the package API is not seen until the cache is cleared
+        QUI::getDataBaseConnection()->insert($this->table, [
+            'id' => 2,
+            'lang' => self::LANGUAGE,
+            'link' => 'external-link'
+        ]);
+
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url);
+        self::assertFalse($url);
+
+        Permalink::clearCache();
+        Permalink::onSiteGetUrlRewritten($this->FirstSite, $url);
+        self::assertSame($this->permalinkUrl('external-link'), $url);
     }
 
     public function testUrlNormalizationKeepsPathSeparators(): void
@@ -414,8 +517,16 @@ class PermalinkLifecycleTest extends TestCase
         $Import->invoke(null, $this->table, $definition);
     }
 
+    /**
+     * CLI has no request project, so the core and the permalink build absolute URLs
+     */
+    private function permalinkUrl(string $path): string
+    {
+        return 'https://permalinks.test' . URL_DIR . $path;
+    }
+
     private function sitesTable(): string
     {
-        return QUI::getDBProjectTableName('sites', $this->Project);
+        return $this->sitesTable;
     }
 }

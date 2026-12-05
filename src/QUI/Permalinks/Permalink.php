@@ -29,6 +29,18 @@ class Permalink
     private static bool $databaseErrorLogged = false;
 
     /**
+     * Permalinks of the current request, key: project_lang_id, value: link or null (none)
+     *
+     * @var array<string, string|null>
+     */
+    private static array $linkCache = [];
+
+    /**
+     * True while the URL of the site itself is built, the permalink must not replace it
+     */
+    private static bool $bypassUrlRewritten = false;
+
+    /**
      * Set the permalink for a Site
      *
      * @param \QUI\Projects\Site $Site
@@ -100,6 +112,8 @@ class Permalink
             'link' => $permalink
         ]);
 
+        self::clearCache();
+
         return true;
     }
 
@@ -109,12 +123,29 @@ class Permalink
      * @param \QUI\Projects\Site $Site
      *
      * @throws \QUI\Exception
+     * @throws DBALException - e.g. if the permalink table is missing
      * @return string
      */
     public static function getPermalinkForSite($Site)
     {
-        $Project = $Site->getProject();
-        $table   = QUI::getDBProjectTableName('permalinks', $Project, false);
+        $Project  = $Site->getProject();
+        $cacheKey = self::getCacheKey($Site);
+
+        if (array_key_exists($cacheKey, self::$linkCache)) {
+            if (self::$linkCache[$cacheKey] === null) {
+                throw new QUI\Exception(
+                    QUI::getLocale()->get(
+                        'quiqqer/permalinks',
+                        'exception.not.found'
+                    ),
+                    404
+                );
+            }
+
+            return self::$linkCache[$cacheKey];
+        }
+
+        $table = QUI::getDBProjectTableName('permalinks', $Project, false);
 
         $QueryBuilder = QUI::getQueryBuilder();
         $result = $QueryBuilder
@@ -128,6 +159,8 @@ class Permalink
             ->executeQuery()
             ->fetchAssociative();
 
+        self::$linkCache[$cacheKey] = $result === false ? null : (string)$result['link'];
+
         if ($result === false) {
             throw new QUI\Exception(
                 QUI::getLocale()->get(
@@ -139,6 +172,68 @@ class Permalink
         }
 
         return $result['link'];
+    }
+
+    /**
+     * Return the public URL of a permalink, built like the core builds site URLs
+     * (Output::getSiteUrl()): installation directory, language path of the vhost and
+     * the host if the site belongs to another project or host than the current request.
+     */
+    public static function getPermalinkUrl(QUI\Interfaces\Projects\Site $Site, string $link): string
+    {
+        $Project = $Site->getProject();
+        $languagePath = trim($Project->getVHostPath(), '/');
+        $url = ltrim($link, '/');
+
+        if ($languagePath !== '') {
+            $url = $languagePath . '/' . $url;
+        }
+
+        $url = URL_DIR . $url;
+
+        $RewriteProject = QUI::getRewrite()->getProject();
+
+        if ($RewriteProject === null || $RewriteProject->toArray() != $Project->toArray()) {
+            return rtrim((string)$Project->getVHost(true, true), '/') . $url;
+        }
+
+        $projectHost = str_replace(['https://', 'http://'], '', (string)$Project->getHost());
+        $httpHost = $_SERVER['HTTP_HOST'] ?? null;
+
+        if ($httpHost === null || ($httpHost != $projectHost && $projectHost != '')) {
+            return rtrim((string)$Project->getVHost(true, true), '/') . $url;
+        }
+
+        return $url;
+    }
+
+    /**
+     * Return the regular URL of a site, without its permalink
+     */
+    public static function getSiteUrlWithoutPermalink(QUI\Interfaces\Projects\Site $Site): string
+    {
+        self::$bypassUrlRewritten = true;
+
+        try {
+            return $Site->getUrlRewritten();
+        } finally {
+            self::$bypassUrlRewritten = false;
+        }
+    }
+
+    /**
+     * Forget the cached permalinks, e.g. after a permalink changed
+     */
+    public static function clearCache(): void
+    {
+        self::$linkCache = [];
+    }
+
+    private static function getCacheKey(QUI\Interfaces\Projects\Site $Site): string
+    {
+        $Project = $Site->getProject();
+
+        return $Project->getName() . '_' . $Project->getLang() . '_' . (int)$Site->getId();
     }
 
     /**
@@ -223,6 +318,8 @@ class Permalink
             'id'   => $Site->getId(),
             'lang' => $Project->getLang()
         ]);
+
+        self::clearCache();
     }
 
     /**
@@ -263,6 +360,8 @@ class Permalink
                 'lang' => $Project->getLang()
             ]
         );
+
+        self::clearCache();
     }
 
     /**
@@ -289,7 +388,11 @@ class Permalink
             . 'SELECT ' . Doctrine::quoteIdentifier('id') . ' FROM ' . Doctrine::quoteIdentifier($sites)
             . ')';
 
-        return (int)$Connection->executeStatement($sql, ['lang' => $Project->getLang()]);
+        $removed = (int)$Connection->executeStatement($sql, ['lang' => $Project->getLang()]);
+
+        self::clearCache();
+
+        return $removed;
     }
 
     /**
@@ -500,8 +603,19 @@ class Permalink
         }
 
         $path = ltrim((string)($_REQUEST['_url'] ?? ''), '/');
+        $Rewrite = QUI::getRewrite();
+        $Project = $Rewrite->getProject();
 
-        self::resolveNotFound(QUI::getRewrite(), $path);
+        // the permalink URL carries the language path of the vhost, the stored link does not
+        if ($Project !== null) {
+            $languagePath = trim($Project->getVHostPath(), '/');
+
+            if ($languagePath !== '' && str_starts_with($path, $languagePath . '/')) {
+                $path = substr($path, strlen($languagePath) + 1);
+            }
+        }
+
+        self::resolveNotFound($Rewrite, $path);
     }
 
     /**
@@ -529,8 +643,8 @@ class Permalink
                 str_contains($url, '.html')
                 && (int)QUI::conf('globals', 'htmlSuffix') === 0
             ) {
-                // redirect to original site
-                $Redirect = new RedirectResponse($Site->getUrlRewritten());
+                // redirect to original site, not to the permalink: it can be the requested URL
+                $Redirect = new RedirectResponse(self::getSiteUrlWithoutPermalink($Site));
                 $Redirect->setStatusCode(Response::HTTP_SEE_OTHER);
 
                 echo $Redirect->getContent();
@@ -566,17 +680,54 @@ class Permalink
     }
 
     /**
+     * Event : on site get url rewritten
+     * A site with a permalink is linked by its permalink (navigation, sitemap, canonical, ...).
+     * URLs with path or GET parameters (e.g. pagination) keep the regular URL, a permalink
+     * only addresses the site itself.
+     *
+     * @param \QUI\Projects\Site $Site
+     * @param mixed $result - URL of a previous handler, false if none
+     * @param array<array-key, mixed> $params
+     * @param array<array-key, mixed> $getParams
+     */
+    public static function onSiteGetUrlRewritten(
+        $Site,
+        mixed &$result,
+        array $params = [],
+        array $getParams = []
+    ): void {
+        if (self::$bypassUrlRewritten || !empty($result) || !empty($params) || !empty($getParams)) {
+            return;
+        }
+
+        try {
+            $link = self::getPermalinkForSite($Site);
+        } catch (QUI\Exception) {
+            return;
+        } catch (DBALException $Exception) {
+            self::logDatabaseError($Exception);
+
+            return;
+        }
+
+        if ($link === '') {
+            return;
+        }
+
+        $result = self::getPermalinkUrl($Site, $link);
+    }
+
+    /**
+     * @deprecated The core fires siteGetUrlRewritten, use onSiteGetUrlRewritten
+     *
      * @param \QUI\Projects\Site\Edit $Site
      * @param string $url
      */
     public static function onUrlRewritten($Site, string &$url): void
     {
-        // try getting the permalink for siteId
         try {
-            $permalinkForSite = self::getPermalinkForSite($Site);
-            $url = $permalinkForSite;
-        } catch (\Exception $Exception) {
-//            QUI\System\Log::writeException($Exception);
+            $url = self::getPermalinkForSite($Site);
+        } catch (\Exception) {
         }
     }
 

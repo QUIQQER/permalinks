@@ -5,6 +5,7 @@
     <event on="onSiteLoad" fire="\QUI\Permalinks\Permalink::onSiteLoad" />
     <!-- only requests the core cannot resolve itself: real sites always win over permalinks -->
     <event on="onErrorHeaderShowBefore" fire="\QUI\Permalinks\Permalink::onErrorHeaderShowBefore" />
-    <event on="onUrlRewritten" fire="\QUI\Permalinks\Permalink::onUrlRewritten" />
+    <!-- links to a site with a permalink use the permalink -->
+    <event on="onSiteGetUrlRewritten" fire="\QUI\Permalinks\Permalink::onSiteGetUrlRewritten" />
     <event on="onSiteDestroy" fire="\QUI\Permalinks\Permalink::onSiteDestroy" />
 </events>
